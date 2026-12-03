@@ -34,14 +34,14 @@ from .core import (
     render_fold_crossing_proof_png,
     run_foldbridge_on_slices,
 )
-from .s3_zarr_streamer import OMEZarrStreamer
 from .tifxyz_io import load_tifxyz
+from .vc3d_bridge_cli import stream_l1_axial_slices
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="foldbridge3d",
-        description="FoldBridge3D v3.0: Curvature-adaptive dipole-locked Viterbi fold-crossing unwrapper (.tifxyz).",
+        description="FoldBridge3D v3.1: Curvature-adaptive dipole-locked Viterbi fold-crossing unwrapper (.tifxyz).",
     )
     ap.add_argument("--seed", type=Path, required=True, help="Input .tifxyz seed surface directory.")
     ap.add_argument("--volume", type=str, required=True, help="OME-Zarr URI or local path (surface-m7 or raw CT).")
@@ -82,24 +82,13 @@ def main(argv: list[str] | None = None) -> int:
     pad = max(int(args.crop_pad_l1), int(round(max(n_left, n_right) * float(args.step_ds_l1) * 0.85)) + 96)
 
     with httpx.Client(timeout=45.0, follow_redirects=True, limits=httpx.Limits(max_connections=32)) as client:
-        with OMEZarrStreamer(args.volume, max_subvolume_bytes=128 * 1024 * 1024, max_cache_bytes=1024**3, client=client) as st:
-            sp1 = st.get_level_spec("1")
-            vz, vy, vx = sp1.shape
-            oy_l1 = max(0, int(np.floor(y_l1_anc.min())) - pad)
-            ey_l1 = min(vy, int(np.ceil(y_l1_anc.max())) + pad)
-            ox_l1 = max(0, int(np.floor(x_l1_anc.min())) - pad)
-            ex_l1 = min(vx, int(np.ceil(x_l1_anc.max())) + pad)
-
-            print(
-                f"[foldbridge3d] Streaming {len(z_l0)} L1 slices ({ey_l1-oy_l1}x{ex_l1-ox_l1}) mode={args.mode} "
-                f"steps=(-{n_left}, +{n_right})...",
-                flush=True,
-            )
-            slices_l1 = []
-            for zv in z_l0:
-                zl1 = max(0, min(vz - 1, int(round((zv - 0.5) * 0.5))))
-                sub, _ = st.stream_subvolume(slice(zl1, zl1 + 1), slice(oy_l1, ey_l1), slice(ox_l1, ex_l1), level="1")
-                slices_l1.append(sub[0].astype(np.float32))
+        y_req = (int(np.floor(y_l1_anc.min())) - pad, int(np.ceil(y_l1_anc.max())) + pad)
+        x_req = (int(np.floor(x_l1_anc.min())) - pad, int(np.ceil(x_l1_anc.max())) + pad)
+        print(
+            f"[foldbridge3d] Streaming {len(z_l0)} L1 slices mode={args.mode} steps=(-{n_left}, +{n_right})...",
+            flush=True,
+        )
+        slices_l1, (oy_l1, ox_l1) = stream_l1_axial_slices(args.volume, z_l0, y_req, x_req, client=client)
 
     t_alg0 = time.monotonic()
     res = run_foldbridge_on_slices(z_l0, slices_l1, (oy_l1, ox_l1), anc_yx, anc_tan, cfg=cfg)

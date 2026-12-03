@@ -27,6 +27,7 @@ from dataclasses import asdict, dataclass, field
 import json
 import math
 import os
+from pathlib import Path
 import struct
 import threading
 import time
@@ -186,9 +187,32 @@ class StreamMetrics:
         return d
 
 
-def normalize_zarr_url(uri_or_key: str) -> str:
-    """Convert alias, `s3://`, or `hf://buckets/` URI into an anonymous HTTPS base URL."""
-    target = VESUVIUS_ENDPOINTS.get(uri_or_key, FIRST_LETTERS_2027_VOLUMES.get(uri_or_key, uri_or_key))
+def _resolve_local_zarr_path(uri_or_key: str | os.PathLike[str]) -> Path | None:
+    """Return a local `Path` if `uri_or_key` points to a local directory or `file://` URI, else `None`."""
+    if isinstance(uri_or_key, os.PathLike):
+        return Path(uri_or_key).expanduser().resolve()
+    raw = str(uri_or_key).strip()
+    if raw in VESUVIUS_ENDPOINTS:
+        return None
+    if raw.startswith("file://"):
+        local_str = raw[len("file://") :]
+        if len(local_str) >= 3 and local_str[0] == "/" and local_str[2] == ":":
+            local_str = local_str[1:]
+        return Path(local_str).expanduser().resolve()
+    if raw.startswith(("s3://", "hf://", "https://", "http://")):
+        return None
+    candidate = Path(raw).expanduser()
+    if candidate.exists() or os.sep in raw or "/" in raw or raw.endswith(".zarr"):
+        return candidate.resolve()
+    return None
+
+
+def normalize_zarr_url(uri_or_key: str | os.PathLike[str]) -> str:
+    """Convert alias, `s3://`, `hf://buckets/`, or local path into a normalized base URL/path."""
+    local_root = _resolve_local_zarr_path(uri_or_key)
+    if local_root is not None:
+        return local_root.as_uri()
+    target = VESUVIUS_ENDPOINTS.get(str(uri_or_key), str(uri_or_key))
     target = target.strip().rstrip("/")
     if target.startswith("s3://"):
         without_scheme = target[len("s3://") :]
@@ -580,11 +604,11 @@ class ByteBudgetLRUCache:
 # Main Zero-Disk OME-Zarr HTTP/S3/HF Streamer
 # ---------------------------------------------------------------------------
 class OMEZarrStreamer:
-    """Streams OME-Zarr v2 & standard v3 subvolumes over HTTP/HTTPS without disk writes."""
+    """Streams OME-Zarr v2 & standard v3 subvolumes from HTTP/S3/HF or local `.zarr` directories."""
 
     def __init__(
         self,
-        uri_or_key: str,
+        uri_or_key: str | os.PathLike[str],
         *,
         max_cache_bytes: int = 32 * 1024 * 1024,
         max_subvolume_bytes: int = 64 * 1024 * 1024,
@@ -592,7 +616,8 @@ class OMEZarrStreamer:
         max_retries: int = 3,
         client: httpx.Client | None = None,
     ) -> None:
-        self.source_uri = uri_or_key
+        self.source_uri = str(uri_or_key)
+        self._local_root: Path | None = _resolve_local_zarr_path(uri_or_key)
         self.base_url = normalize_zarr_url(uri_or_key)
         self.max_subvolume_bytes = max_subvolume_bytes
         self.max_retries = max_retries
@@ -679,6 +704,16 @@ class OMEZarrStreamer:
         self.close()
 
     def _http_get_bytes(self, rel_path: str, *, allow_404: bool = False) -> tuple[bytes | None, float]:
+        if self._local_root is not None:
+            t0 = time.perf_counter()
+            fpath = self._local_root / rel_path.lstrip("/") if rel_path else self._local_root
+            if not fpath.is_file():
+                if allow_404:
+                    return None, (time.perf_counter() - t0) * 1000.0
+                raise FileNotFoundError(f"Local OME-Zarr file not found: {fpath}")
+            data = fpath.read_bytes()
+            return data, (time.perf_counter() - t0) * 1000.0
+
         url = f"{self.base_url}/{rel_path.lstrip('/')}" if rel_path else self.base_url
         client = self._get_client()
         last_err: Exception | None = None

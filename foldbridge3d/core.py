@@ -45,20 +45,35 @@ class FoldBridgeConfig:
     turn_angles_deg: tuple[float, ...] = (-14.0, -9.0, -4.5, 0.0, 4.5, 9.0, 14.0)
     normal_shifts_l1: tuple[float, ...] = (-1.4, -0.7, 0.0, 0.7, 1.4)
     dipole_half_len_l1: int = 5  # Signed normal dipole template d in [-5..+5] L1 vx
-    w_dipole: float = 2.00  # Signed air-papyrus dipole lock (prevents verso jumps on touching sheets)
-    w_bridge: float = 3.20  # Air-gap crossing barrier along segment P_cur -> P_cand (blocks cross-gap wrap jumps!)
-    w_crest: float = 1.40  # Local papyrus lamella ridge brightness at P_cand relative to anchor CT
-    w_tensor: float = 0.75  # Alignment with local CT sheet tangent
-    w_turn: float = 0.45  # Quadratic bending penalty
+    w_dipole: float = 3.50  # Signed air-papyrus dipole lock (prevents verso/interior jumps on raw CT!)
+    w_bridge: float = 1.00  # Air-gap crossing barrier along segment P_cur -> P_cand
+    w_crest: float = 0.30  # Mild lamella brightness term (kept low in raw CT so recto boundary stays locked)
+    w_tensor: float = 1.40  # Alignment with local CT sheet tangent
+    w_turn: float = 0.90  # Quadratic bending penalty
     w_lat: float = 0.40  # Lateral normal correction penalty
-    w_z_pos: float = 1.80  # Coupled Z-slice displacement smoothness (bridges horizontal cracks!)
-    w_z_ang: float = 1.30  # Coupled Z-slice tangent-angle coherence
+    w_z_pos: float = 2.40  # Coupled Z-slice displacement smoothness (bridges horizontal cracks!)
+    w_z_ang: float = 2.00  # Coupled Z-slice tangent-angle coherence
     min_dipole_corr_stop: float = -0.05  # Stop tracking if slice enters void/destroyed pulp
     min_papyrus_ct_frac: float = 0.15  # Low-intensity threshold for void/crack detection
     max_void_streak: int = 3  # Consecutive low-intensity steps allowed (bridges 1-2 step cracks via Z-Viterbi!)
     snap_anchor_radius_l1: float = 0.0  # Optional +-L1 normal crest snap at s=0 (use 2.5 for off-crest .tifxyz seeds on m7)
     tangent_ema_alpha: float = 0.50  # Smooth tangent update along arc-length
-    z_smooth_sigma_slices: float = 1.0  # Gentle post-step Z regularization
+    z_smooth_sigma_slices: float = 1.0  # Tilt-invariant incremental displacement Z regularization
+
+    @classmethod
+    def for_raw_ct(
+        cls,
+        *,
+        max_steps_left: int = 300,
+        max_steps_right: int = 300,
+        step_ds_l1: float = 3.0,
+    ) -> "FoldBridgeConfig":
+        """Calibrated dipole-dominant preset for pure raw CT volumes (`53-116 keV`, zero ML dependencies)."""
+        return cls(
+            step_ds_l1=step_ds_l1,
+            max_steps_left=max_steps_left,
+            max_steps_right=max_steps_right,
+        )
 
     @classmethod
     def for_surface_m7(
@@ -77,6 +92,7 @@ class FoldBridgeConfig:
             w_bridge=4.80,
             w_crest=2.20,
             w_tensor=0.80,
+            w_turn=0.45,
             w_z_pos=2.20,
             w_z_ang=1.60,
             min_papyrus_ct_frac=0.08,
@@ -366,15 +382,19 @@ def march_coupled_viterbi_direction(
         step_ncc = np.array([cand_ncc[i, chosen[i]] for i in range(m_slices)], dtype=np.float32)
         step_ct = np.array([cand_ct[i, chosen[i]] for i in range(m_slices)], dtype=np.float32)
 
-        # Smooth positions gently along Z among alive slices to eliminate single-slice jitter
+        # Smooth incremental step displacements `(dy, dx)` gently along Z among alive slices.
+        # Unlike smoothing absolute `(y, x)` (which drags tilted/bowed boundary slices off-sheet),
+        # displacement smoothing is strictly invariant to arbitrary sheet tilt and Z-curvature!
         if cfg.z_smooth_sigma_slices > 0.1 and int(np.sum(alive)) >= 5:
             wt = alive.astype(np.float32)
+            step_dy = np.where(alive, next_y - cur_yx[:, 0], 0.0)
+            step_dx = np.where(alive, next_x - cur_yx[:, 1], 0.0)
             w_sm = np.maximum(gaussian_filter(wt, sigma=cfg.z_smooth_sigma_slices, mode="nearest"), 1e-5)
-            sm_y = gaussian_filter(np.where(alive, next_y, 0.0), sigma=cfg.z_smooth_sigma_slices, mode="nearest") / w_sm
-            sm_x = gaussian_filter(np.where(alive, next_x, 0.0), sigma=cfg.z_smooth_sigma_slices, mode="nearest") / w_sm
-            # Blend 70% Viterbi + 30% Z-smoothed so sharp curves stay tight while cracks stay bridged
-            next_y = np.where(alive, 0.70 * next_y + 0.30 * sm_y, next_y)
-            next_x = np.where(alive, 0.70 * next_x + 0.30 * sm_x, next_x)
+            sm_dy = gaussian_filter(step_dy, sigma=cfg.z_smooth_sigma_slices, mode="nearest") / w_sm
+            sm_dx = gaussian_filter(step_dx, sigma=cfg.z_smooth_sigma_slices, mode="nearest") / w_sm
+            # Blend 70% Viterbi step + 30% Z-smoothed step so sharp curves stay tight while cracks stay bridged
+            next_y = np.where(alive, cur_yx[:, 0] + 0.70 * step_dy + 0.30 * sm_dy, next_y)
+            next_x = np.where(alive, cur_yx[:, 1] + 0.70 * step_dx + 0.30 * sm_dx, next_x)
 
         for i in range(m_slices):
             if not alive[i]:
@@ -604,13 +624,42 @@ def export_foldbridge_to_tifxyz(
     step_s_l0: float,
     voxel_size_um: float = 9.362,
     uuid: str = "foldbridge3d_sheet",
+    target_spacing_vx: float = 20.0,
+    grid_orientation: dict[str, Any] | None = None,
+    surface_orientation: Any | None = None,
+    extra_meta: dict[str, Any] | None = None,
 ) -> TifxyzSurface:
-    """Export traced L0 `(M, W, 3)` sheet onto standard `scale=(0.05, 0.05)` (`20 vx` spacing) `.tifxyz`."""
-    # Resample onto clean 20-voxel L0 grid spacing along both Z and S so `scale_yx=(0.05, 0.05)`!
+    """Export traced L0 `(M, W, 3)` sheet onto exact isotropic `scale=(1/spacing, 1/spacing)` `.tifxyz`."""
+    # Resample onto clean isotropic L0 grid spacing along both Z and S so `scale_yx=(0.05, 0.05)` matches
+    # VC3D's `QuadSurface` and `repair_tifxyz_spacing.py` spacing contract!
     m, w, _ = zyxs_l0.shape
     vm = (zyxs_l0[..., 0] > 0.0) & np.all(np.isfinite(zyxs_l0), axis=-1)
-    target_h = max(4, int(round((m - 1) * float(step_z_l0) / 20.0)) + 1)
-    target_w = max(4, int(round((w - 1) * float(step_s_l0) / 20.0)) + 1)
+    spacing = max(1.0, float(target_spacing_vx))
+
+    eff_step_z = float(step_z_l0)
+    r_ok = vm[:-1, :] & vm[1:, :]
+    if np.any(r_ok):
+        r_dists = np.linalg.norm(
+            zyxs_l0[1:, :][r_ok].astype(np.float64) - zyxs_l0[:-1, :][r_ok].astype(np.float64),
+            axis=-1,
+        )
+        med_r = float(np.median(r_dists))
+        if math.isfinite(med_r) and med_r > 1e-3:
+            eff_step_z = med_r
+
+    eff_step_s = float(step_s_l0)
+    c_ok = vm[:, :-1] & vm[:, 1:]
+    if np.any(c_ok):
+        c_dists = np.linalg.norm(
+            zyxs_l0[:, 1:][c_ok].astype(np.float64) - zyxs_l0[:, :-1][c_ok].astype(np.float64),
+            axis=-1,
+        )
+        med_c = float(np.median(c_dists))
+        if math.isfinite(med_c) and med_c > 1e-3:
+            eff_step_s = med_c
+
+    target_h = max(4, int(round((m - 1) * eff_step_z / spacing)) + 1)
+    target_w = max(4, int(round((w - 1) * eff_step_s / spacing)) + 1)
 
     u_lin = np.linspace(0.0, float(m - 1), target_h, dtype=np.float64)
     v_lin = np.linspace(0.0, float(w - 1), target_w, dtype=np.float64)
@@ -627,12 +676,16 @@ def export_foldbridge_to_tifxyz(
     out_zyx = np.stack([rz, ry, rx], axis=-1)
     out_zyx[~vm_up] = INVALID_SENTINEL
 
+    recip = 1.0 / spacing
     surf = TifxyzSurface(
         zyxs=out_zyx,
-        scale_yx=(0.05, 0.05),
+        scale_yx=(recip, recip),
         uuid=uuid,
         source="foldbridge3d",
         voxel_size_um=float(voxel_size_um),
+        grid_orientation=grid_orientation,
+        surface_orientation=surface_orientation,
+        extra_meta=dict(extra_meta) if extra_meta else {},
     )
     surf.canonicalize_invalid_inplace()
     save_tifxyz(surf, out_dir)

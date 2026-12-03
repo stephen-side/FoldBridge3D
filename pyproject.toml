@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "foldbridge3d"
-version = "3.0.1"
-description = "Curvature-adaptive 3D dipole-locked coupled Viterbi fold-crossing unwrapper for Herculaneum papyrus scrolls (.tifxyz)."
+version = "3.1.0"
+description = "Curvature-adaptive 3D dipole-locked coupled Viterbi fold-crossing unwrapper and VC3D segment bridger (.tifxyz)."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
@@ -20,6 +20,7 @@ dependencies = [
 
 [project.scripts]
 foldbridge3d = "foldbridge3d.cli:main"
+foldbridge3d-vc3d = "foldbridge3d.vc3d_bridge_cli:main"
 
 [tool.setuptools.packages.find]
 include = ["foldbridge3d*"]
